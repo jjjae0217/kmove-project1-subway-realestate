@@ -1,0 +1,298 @@
+// ============================================================
+// 2호선 대시보드 - 측정값 24개 일괄 생성 (2026-08-28)
+//
+// 사용법
+//   1. Power BI Desktop에서 보고서 열기
+//   2. 왼쪽 세로 아이콘 중 "DAX 쿼리 뷰"
+//   3. 이 파일 내용 전체를 붙여넣기
+//   4. DEFINE 위에 뜨는 [모델 업데이트: 새 측정값 추가] 클릭
+//
+// 전제: 모델에 [역별 지하철이용량], [평균가격] 기본 측정값이 이미 있다.
+// 한글이 들어간 테이블 이름은 작은따옴표로 감싸야 파싱 오류가 나지 않는다.
+// ============================================================
+
+DEFINE
+
+// ------------------------------------------------------------
+// A. 상관분석 (페이지 2)
+// ------------------------------------------------------------
+
+// 서식: 소수점 3자리
+MEASURE '_메저'[상관계수] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS (
+                ALLSELECTED ( 'Dim_역'[역명] ),
+                "@U", [역별 지하철이용량],
+                "@P", [평균가격]
+            ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sup = SUMX ( _t, ( [@U] - _mu ) * ( [@P] - _mp ) )
+    VAR _suu = SUMX ( _t, ( [@U] - _mu ) ^ 2 )
+    VAR _spp = SUMX ( _t, ( [@P] - _mp ) ^ 2 )
+    RETURN
+        IF ( _n >= 3, DIVIDE ( _sup, SQRT ( _suu * _spp ) ) )
+
+// 서식: 정수
+MEASURE '_메저'[표본 수] =
+    COUNTROWS (
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@P", [평균가격] ),
+            NOT ISBLANK ( [@P] )
+        )
+    )
+
+// 서식: 소수점 3자리 (t 임계값 2.05 ≒ 유의수준 5%, 자유도 약 30)
+MEASURE '_메저'[임계 상관계수] =
+    VAR _n = [표본 수]
+    VAR _tc = 2.05
+    RETURN
+        IF ( _n > 3, DIVIDE ( _tc, SQRT ( _n - 2 + _tc ^ 2 ) ) )
+
+MEASURE '_메저'[임계 상관계수 음수] = -[임계 상관계수]
+
+MEASURE '_메저'[유의성 판정] =
+    VAR _r = [상관계수]
+    VAR _c = [임계 상관계수]
+    RETURN
+        IF (
+            ISBLANK ( _r ) || ISBLANK ( _c ),
+            "—",
+            IF ( ABS ( _r ) >= _c, "유의함", "유의하지 않음" )
+        )
+
+// ------------------------------------------------------------
+// B. 역 유형 4분면 (페이지 3)
+// ------------------------------------------------------------
+
+// 서식: 소수점 2자리
+MEASURE '_메저'[이용량 Z] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS (
+                ALLSELECTED ( 'Dim_역'[역명] ),
+                "@U", [역별 지하철이용량],
+                "@P", [평균가격]
+            ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _sd = SQRT ( DIVIDE ( SUMX ( _t, ( [@U] - _mu ) ^ 2 ), _n - 1 ) )
+    VAR _cur = [역별 지하철이용량]
+    RETURN
+        IF (
+            _n >= 3 && _sd > 0 && NOT ISBLANK ( [평균가격] ),
+            DIVIDE ( _cur - _mu, _sd )
+        )
+
+// 서식: 소수점 2자리
+MEASURE '_메저'[가격 Z] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS (
+                ALLSELECTED ( 'Dim_역'[역명] ),
+                "@U", [역별 지하철이용량],
+                "@P", [평균가격]
+            ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sd = SQRT ( DIVIDE ( SUMX ( _t, ( [@P] - _mp ) ^ 2 ), _n - 1 ) )
+    VAR _cur = [평균가격]
+    RETURN
+        IF ( _n >= 3 && _sd > 0, DIVIDE ( _cur - _mp, _sd ) )
+
+MEASURE '_메저'[역 유형] =
+    VAR _u = [이용량 Z]
+    VAR _p = [가격 Z]
+    RETURN
+        IF (
+            ISBLANK ( _u ) || ISBLANK ( _p ),
+            BLANK (),
+            IF (
+                _u > 0,
+                IF ( _p > 0, "교통허브·고가", "교통허브·중저가" ),
+                IF ( _p > 0, "주거중심·고가", "주거중심·중저가" )
+            )
+        )
+
+// 산점도 표식 색 조건부 서식용 (범례에는 측정값을 못 넣으므로 색 코드로 대신)
+MEASURE '_메저'[역 유형 색] =
+    SWITCH (
+        [역 유형],
+        "교통허브·고가", "#00A84D",
+        "교통허브·중저가", "#E4572E",
+        "주거중심·고가", "#2D6BB5",
+        "주거중심·중저가", "#A8AC9E",
+        "#DFE2D8"
+    )
+
+// 서식: 소수점 2자리. 양수 = 이용량 대비 비싼 역
+MEASURE '_메저'[교통량 대비 가격 격차] =
+    VAR _u = [이용량 Z]
+    VAR _p = [가격 Z]
+    RETURN
+        IF ( NOT ISBLANK ( _u ) && NOT ISBLANK ( _p ), _p - _u )
+
+// --- 유형별 역 수 카드 4개 ---
+// 다른 측정값을 참조하지 않고 내부에서 직접 계산 (중첩 ALLSELECTED가 꼬이는 걸 피함)
+
+MEASURE '_메저'[교통허브 고가] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [역별 지하철이용량], "@P", [평균가격] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sdu = SQRT ( DIVIDE ( SUMX ( _t, ( [@U] - _mu ) ^ 2 ), _n - 1 ) )
+    VAR _sdp = SQRT ( DIVIDE ( SUMX ( _t, ( [@P] - _mp ) ^ 2 ), _n - 1 ) )
+    RETURN
+        COUNTROWS ( FILTER ( _t, DIVIDE ( [@U] - _mu, _sdu ) > 0 && DIVIDE ( [@P] - _mp, _sdp ) > 0 ) ) + 0
+
+MEASURE '_메저'[교통허브 중저가] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [역별 지하철이용량], "@P", [평균가격] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sdu = SQRT ( DIVIDE ( SUMX ( _t, ( [@U] - _mu ) ^ 2 ), _n - 1 ) )
+    VAR _sdp = SQRT ( DIVIDE ( SUMX ( _t, ( [@P] - _mp ) ^ 2 ), _n - 1 ) )
+    RETURN
+        COUNTROWS ( FILTER ( _t, DIVIDE ( [@U] - _mu, _sdu ) > 0 && DIVIDE ( [@P] - _mp, _sdp ) <= 0 ) ) + 0
+
+MEASURE '_메저'[주거중심 고가] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [역별 지하철이용량], "@P", [평균가격] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sdu = SQRT ( DIVIDE ( SUMX ( _t, ( [@U] - _mu ) ^ 2 ), _n - 1 ) )
+    VAR _sdp = SQRT ( DIVIDE ( SUMX ( _t, ( [@P] - _mp ) ^ 2 ), _n - 1 ) )
+    RETURN
+        COUNTROWS ( FILTER ( _t, DIVIDE ( [@U] - _mu, _sdu ) <= 0 && DIVIDE ( [@P] - _mp, _sdp ) > 0 ) ) + 0
+
+MEASURE '_메저'[주거중심 중저가] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [역별 지하철이용량], "@P", [평균가격] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sdu = SQRT ( DIVIDE ( SUMX ( _t, ( [@U] - _mu ) ^ 2 ), _n - 1 ) )
+    VAR _sdp = SQRT ( DIVIDE ( SUMX ( _t, ( [@P] - _mp ) ^ 2 ), _n - 1 ) )
+    RETURN
+        COUNTROWS ( FILTER ( _t, DIVIDE ( [@U] - _mu, _sdu ) <= 0 && DIVIDE ( [@P] - _mp, _sdp ) <= 0 ) ) + 0
+
+// ------------------------------------------------------------
+// C. 변화 분석 (페이지 4)
+// 2022 → 2025 고정. 2026년은 8월까지 부분 데이터라 제외.
+// ALL('Dim_연도')로 연도 슬라이서 필터를 걷어낸 뒤 연도를 고정한다.
+// ------------------------------------------------------------
+
+MEASURE '_메저'[이용량 2022] =
+    CALCULATE ( [역별 지하철이용량], ALL ( 'Dim_연도' ), 'Dim_연도'[연도] = 2022 )
+
+MEASURE '_메저'[이용량 2025] =
+    CALCULATE ( [역별 지하철이용량], ALL ( 'Dim_연도' ), 'Dim_연도'[연도] = 2025 )
+
+MEASURE '_메저'[평균가격 2022] =
+    CALCULATE ( [평균가격], ALL ( 'Dim_연도' ), 'Dim_연도'[연도] = 2022 )
+
+MEASURE '_메저'[평균가격 2025] =
+    CALCULATE ( [평균가격], ALL ( 'Dim_연도' ), 'Dim_연도'[연도] = 2025 )
+
+// 서식: 백분율 1자리
+MEASURE '_메저'[이용량 변화율] =
+    VAR _a = [이용량 2022]
+    VAR _b = [이용량 2025]
+    RETURN
+        IF ( _a > 0 && NOT ISBLANK ( _b ), DIVIDE ( _b, _a ) - 1 )
+
+// 서식: 백분율 1자리
+MEASURE '_메저'[가격 변화율] =
+    VAR _a = [평균가격 2022]
+    VAR _b = [평균가격 2025]
+    RETURN
+        IF ( _a > 0 && NOT ISBLANK ( _b ), DIVIDE ( _b, _a ) - 1 )
+
+// 서식: 소수점 3자리
+MEASURE '_메저'[변화율 상관] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [이용량 변화율], "@P", [가격 변화율] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    VAR _n = COUNTROWS ( _t )
+    VAR _mu = AVERAGEX ( _t, [@U] )
+    VAR _mp = AVERAGEX ( _t, [@P] )
+    VAR _sup = SUMX ( _t, ( [@U] - _mu ) * ( [@P] - _mp ) )
+    VAR _suu = SUMX ( _t, ( [@U] - _mu ) ^ 2 )
+    VAR _spp = SUMX ( _t, ( [@P] - _mp ) ^ 2 )
+    RETURN
+        IF ( _n >= 3, DIVIDE ( _sup, SQRT ( _suu * _spp ) ) )
+
+// 서식: 백분율 1자리 (극단값 하나에 흔들리지 않도록 평균 대신 중앙값)
+MEASURE '_메저'[이용량 변화율 중앙값] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [이용량 변화율], "@P", [가격 변화율] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    RETURN
+        MEDIANX ( _t, [@U] )
+
+// 서식: 백분율 1자리
+MEASURE '_메저'[가격 변화율 중앙값] =
+    VAR _t =
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [이용량 변화율], "@P", [가격 변화율] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    RETURN
+        MEDIANX ( _t, [@P] )
+
+// 서식: 정수. 2022·2025 양쪽에 거래가 있는 역만 집계
+MEASURE '_메저'[비교 역 수] =
+    COUNTROWS (
+        FILTER (
+            ADDCOLUMNS ( ALLSELECTED ( 'Dim_역'[역명] ), "@U", [이용량 변화율], "@P", [가격 변화율] ),
+            NOT ISBLANK ( [@U] ) && NOT ISBLANK ( [@P] )
+        )
+    ) + 0
+
+// ------------------------------------------------------------
+// 검증용 쿼리: 아파트 · 매매 · 2025년 기준 33개 역의 Z점수와 유형
+// ------------------------------------------------------------
+
+EVALUATE
+CALCULATETABLE (
+    ADDCOLUMNS (
+        VALUES ( 'Dim_역'[역명] ),
+        "이용량", [역별 지하철이용량],
+        "평균가격", [평균가격],
+        "이용량Z", [이용량 Z],
+        "가격Z", [가격 Z],
+        "유형", [역 유형],
+        "격차", [교통량 대비 가격 격차]
+    ),
+    'Dim_연도'[연도] = 2025,
+    'Fact_부동산'[주택유형] = "아파트",
+    'Fact_부동산'[거래유형] = "매매"
+)
+ORDER BY [격차] ASC
